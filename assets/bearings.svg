@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <rect width="120" height="120" rx="16" fill="#F1F5F9"/>
+  <ellipse cx="60" cy="98" rx="34" ry="6" fill="#CBD5E1" opacity="0.65"/>
+  <!-- Outer race -->
+  <circle cx="60" cy="58" r="34" fill="#94A3B8" stroke="#475569" stroke-width="2.5"/>
+  <circle cx="60" cy="58" r="27" fill="#E2E8F0"/>
+  <!-- Steel balls -->
+  <circle cx="60" cy="36.5" r="5.2" fill="#475569"/>
+  <circle cx="75.2" cy="42.8" r="5.2" fill="#475569"/>
+  <circle cx="81.5" cy="58" r="5.2" fill="#475569"/>
+  <circle cx="75.2" cy="73.2" r="5.2" fill="#475569"/>
+  <circle cx="60" cy="79.5" r="5.2" fill="#475569"/>
+  <circle cx="44.8" cy="73.2" r="5.2" fill="#475569"/>
+  <circle cx="38.5" cy="58" r="5.2" fill="#475569"/>
+  <circle cx="44.8" cy="42.8" r="5.2" fill="#475569"/>
+  <!-- Specular highlights on balls -->
+  <circle cx="58.5" cy="35" r="1.5" fill="#F8FAFC"/>
+  <circle cx="80" cy="56.5" r="1.5" fill="#F8FAFC"/>
+  <circle cx="43.3" cy="41.3" r="1.5" fill="#F8FAFC"/>
+  <!-- Inner race -->
+  <circle cx="60" cy="58" r="16" fill="#64748B" stroke="#334155" stroke-width="2"/>
+  <circle cx="60" cy="58" r="9.5" fill="#F1F5F9" stroke="#475569" stroke-width="1.5"/>
+</svg>
+

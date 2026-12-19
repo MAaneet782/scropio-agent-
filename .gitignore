@@ -1,0 +1,25 @@
+# Secrets & local environment files (NEVER commit real API keys)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Local raw demo recordings, walkthrough exports & case notes (kept local only)
+demo_videos/
+*.webm
+*.mp4
+*.pdf
+demo_video_script.md
+PROJECT_CONTEXT.md
+.DS_Store
+Thumbs.db
+

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <rect width="120" height="120" rx="16" fill="#F1F5F9"/>
+  <ellipse cx="60" cy="99" rx="30" ry="5.5" fill="#CBD5E1" opacity="0.65"/>
+  <!-- Cardboard core top/bottom -->
+  <rect x="48" y="22" width="24" height="72" rx="4" fill="#D97706" opacity="0.75"/>
+  <!-- Stretch film body -->
+  <rect x="33" y="30" width="54" height="58" rx="6" fill="#E2E8F0" stroke="#64748B" stroke-width="2"/>
+  <rect x="37" y="34" width="12" height="50" rx="3" fill="#FFFFFF" opacity="0.65"/>
+  <!-- Top ellipse & hollow core -->
+  <ellipse cx="60" cy="30" rx="27" ry="6.5" fill="#F8FAFC" stroke="#64748B" stroke-width="2"/>
+  <ellipse cx="60" cy="30" rx="12" ry="3.2" fill="#B45309" stroke="#78350F" stroke-width="1.5"/>
+  <ellipse cx="60" cy="30" rx="7" ry="1.8" fill="#475569"/>
+  <!-- Film wrap edge detail -->
+  <path d="M87 38 L92 42 L92 78 L87 82" fill="#CBD5E1" stroke="#64748B" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>
+
