@@ -1,14 +1,19 @@
 """Deterministic procurement tools backed by 4 Excel files inside ./data/.
 
 Zero hardcoded scenario outcomes: every check reads directly from Excel via
-pandas.read_excel(), and stateful PO / simulation updates persist back to Excel.
+pandas.read_excel(), and stateful PO / simulation updates persist atomically
+under a process-wide lock so concurrent Streamlit sessions never corrupt .xlsx ZIPs.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import tempfile
+import threading
 from typing import Any
+import zipfile
 
 import pandas as pd
 
@@ -30,45 +35,96 @@ AUDIT_COLUMNS = [
     "po_status",
 ]
 
+_EXCEL_LOCK = threading.RLock()
+
+
+def _atomic_write_df(df: pd.DataFrame, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".xlsx")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        df.to_excel(tmp_path, index=False, engine="openpyxl")
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_sheets(sheets: dict[str, pd.DataFrame], target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".xlsx")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
+            for sheet_name, df in sheets.items():
+                df.to_excel(writer, sheet_name=sheet_name, index=False)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
 
 def _ensure_data_exists() -> None:
-    if not (
-        INVENTORY_FILE.exists()
-        and SUPPLIERS_FILE.exists()
-        and OPEN_POS_BUDGET_FILE.exists()
-        and AUDIT_LOG_FILE.exists()
-    ):
-        from setup_data import build_excel_files
+    with _EXCEL_LOCK:
+        if not (
+            INVENTORY_FILE.exists()
+            and SUPPLIERS_FILE.exists()
+            and OPEN_POS_BUDGET_FILE.exists()
+            and AUDIT_LOG_FILE.exists()
+        ):
+            from setup_data import build_excel_files
 
-        build_excel_files()
+            build_excel_files()
+
+
+def _read_excel_safe(path: Path, sheet_name: str | None = None) -> pd.DataFrame:
+    """Read an .xlsx sheet under lock, self-healing corrupted ZIP files automatically."""
+    with _EXCEL_LOCK:
+        _ensure_data_exists()
+        try:
+            if sheet_name is not None:
+                return pd.read_excel(path, sheet_name=sheet_name, engine="openpyxl")
+            return pd.read_excel(path, engine="openpyxl")
+        except (zipfile.BadZipFile, EOFError, KeyError, OSError, ValueError):
+            if path == AUDIT_LOG_FILE:
+                empty_df = pd.DataFrame(columns=AUDIT_COLUMNS)
+                _atomic_write_df(empty_df, AUDIT_LOG_FILE)
+                return empty_df
+            from setup_data import build_excel_files
+
+            build_excel_files()
+            if sheet_name is not None:
+                return pd.read_excel(path, sheet_name=sheet_name, engine="openpyxl")
+            return pd.read_excel(path, engine="openpyxl")
+
+
+def _write_open_pos_and_budgets(open_pos_df: pd.DataFrame, budgets_df: pd.DataFrame) -> None:
+    _atomic_write_sheets(
+        {"open_pos": open_pos_df, "budgets": budgets_df},
+        OPEN_POS_BUDGET_FILE,
+    )
 
 
 def list_inventory() -> list[dict[str, Any]]:
-    _ensure_data_exists()
-    df = pd.read_excel(INVENTORY_FILE)
+    df = _read_excel_safe(INVENTORY_FILE)
     return df.to_dict(orient="records")
 
 
 def read_erp_tables() -> dict[str, pd.DataFrame]:
     """Return all live ERP Excel sheets for inspection and simulation controls."""
-    _ensure_data_exists()
-    return {
-        "inventory": pd.read_excel(INVENTORY_FILE),
-        "suppliers": pd.read_excel(SUPPLIERS_FILE),
-        "open_pos": pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="open_pos"),
-        "budgets": pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="budgets"),
-    }
-
-
-def _write_open_pos_and_budgets(open_pos_df: pd.DataFrame, budgets_df: pd.DataFrame) -> None:
-    with pd.ExcelWriter(OPEN_POS_BUDGET_FILE, engine="openpyxl") as writer:
-        open_pos_df.to_excel(writer, sheet_name="open_pos", index=False)
-        budgets_df.to_excel(writer, sheet_name="budgets", index=False)
+    with _EXCEL_LOCK:
+        return {
+            "inventory": _read_excel_safe(INVENTORY_FILE),
+            "suppliers": _read_excel_safe(SUPPLIERS_FILE),
+            "open_pos": _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="open_pos"),
+            "budgets": _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="budgets"),
+        }
 
 
 def check_inventory(sku: str) -> dict[str, Any]:
-    _ensure_data_exists()
-    df = pd.read_excel(INVENTORY_FILE)
+    df = _read_excel_safe(INVENTORY_FILE)
     rows = df[df["sku"] == sku]
     if rows.empty:
         return {"found": False, "sku": sku, "error": f"Unknown SKU: {sku}"}
@@ -91,8 +147,7 @@ def check_inventory(sku: str) -> dict[str, Any]:
 
 
 def check_open_pos(sku: str) -> dict[str, Any]:
-    _ensure_data_exists()
-    df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
+    df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
     matches = df[
         (df["sku"].astype(str) == str(sku))
         & (df["status"].astype(str).str.upper() == "OPEN")
@@ -106,8 +161,7 @@ def check_open_pos(sku: str) -> dict[str, Any]:
 
 
 def check_supplier_risk(supplier_id: str) -> dict[str, Any]:
-    _ensure_data_exists()
-    df = pd.read_excel(SUPPLIERS_FILE)
+    df = _read_excel_safe(SUPPLIERS_FILE)
     rows = df[df["supplier_id"].astype(str) == str(supplier_id)]
     if rows.empty:
         return {
@@ -130,9 +184,9 @@ def check_supplier_risk(supplier_id: str) -> dict[str, Any]:
 
 
 def get_price_history(sku: str, supplier_id: str) -> dict[str, Any]:
-    _ensure_data_exists()
-    inv_df = pd.read_excel(INVENTORY_FILE)
-    sup_df = pd.read_excel(SUPPLIERS_FILE)
+    with _EXCEL_LOCK:
+        inv_df = _read_excel_safe(INVENTORY_FILE)
+        sup_df = _read_excel_safe(SUPPLIERS_FILE)
     inv_rows = inv_df[inv_df["sku"].astype(str) == str(sku)]
     sup_rows = sup_df[
         (sup_df["sku"].astype(str) == str(sku))
@@ -165,9 +219,9 @@ def get_price_history(sku: str, supplier_id: str) -> dict[str, Any]:
 
 
 def verify_uom_and_catalog(sku: str, supplier_id: str) -> dict[str, Any]:
-    _ensure_data_exists()
-    inv_df = pd.read_excel(INVENTORY_FILE)
-    sup_df = pd.read_excel(SUPPLIERS_FILE)
+    with _EXCEL_LOCK:
+        inv_df = _read_excel_safe(INVENTORY_FILE)
+        sup_df = _read_excel_safe(SUPPLIERS_FILE)
     inv_rows = inv_df[inv_df["sku"].astype(str) == str(sku)]
     sup_rows = sup_df[
         (sup_df["sku"].astype(str) == str(sku))
@@ -208,8 +262,7 @@ def verify_uom_and_catalog(sku: str, supplier_id: str) -> dict[str, Any]:
 
 
 def check_budget(dept_id: str, total_amount: float) -> dict[str, Any]:
-    _ensure_data_exists()
-    df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
+    df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
     rows = df[df["dept_id"].astype(str) == str(dept_id)]
     if rows.empty:
         return {
@@ -242,81 +295,81 @@ def record_po_in_erp(
     po_type: str = "SCORPIO_AUTO",
 ) -> str:
     """Persist a raised/approved PO into open_pos and deduct department budget."""
-    _ensure_data_exists()
-    open_pos_df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
-    budgets_df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
+    with _EXCEL_LOCK:
+        open_pos_df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
+        budgets_df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
 
-    prefix = "PO-AUTO" if po_type == "SCORPIO_AUTO" else "PO-APR"
-    seq = len(open_pos_df) + 1
-    po_id = f"{prefix}-{sku.split('-')[-1]}-{seq}"
-    new_po = pd.DataFrame(
-        [
-            {
-                "po_id": po_id,
-                "sku": sku,
-                "supplier_id": supplier_id,
-                "qty": int(qty),
-                "uom": uom,
-                "status": "OPEN",
-                "created_at": "Just now",
-                "created_by": po_type,
-            }
-        ]
-    )
-    open_pos_df = pd.concat([open_pos_df, new_po], ignore_index=True)
+        prefix = "PO-AUTO" if po_type == "SCORPIO_AUTO" else "PO-APR"
+        seq = len(open_pos_df) + 1
+        po_id = f"{prefix}-{sku.split('-')[-1]}-{seq}"
+        new_po = pd.DataFrame(
+            [
+                {
+                    "po_id": po_id,
+                    "sku": sku,
+                    "supplier_id": supplier_id,
+                    "qty": int(qty),
+                    "uom": uom,
+                    "status": "OPEN",
+                    "created_at": "Just now",
+                    "created_by": po_type,
+                }
+            ]
+        )
+        open_pos_df = pd.concat([open_pos_df, new_po], ignore_index=True)
 
-    b_mask = budgets_df["dept_id"].astype(str) == str(dept_id)
-    if b_mask.any():
-        idx = budgets_df[b_mask].index[0]
-        current_rem = float(budgets_df.at[idx, "remaining_budget"])
-        budgets_df.at[idx, "remaining_budget"] = max(0.0, round(current_rem - float(total_amount), 2))
+        b_mask = budgets_df["dept_id"].astype(str) == str(dept_id)
+        if b_mask.any():
+            idx = budgets_df[b_mask].index[0]
+            current_rem = float(budgets_df.at[idx, "remaining_budget"])
+            budgets_df.at[idx, "remaining_budget"] = max(0.0, round(current_rem - float(total_amount), 2))
 
-    _write_open_pos_and_budgets(open_pos_df, budgets_df)
-    return po_id
+        _write_open_pos_and_budgets(open_pos_df, budgets_df)
+        return po_id
 
 
 def cancel_po_in_erp(sku: str, dept_id: str, total_amount: float) -> str | None:
     """Mark latest OPEN Scorpio PO for SKU as CANCELLED and refund department budget."""
-    _ensure_data_exists()
-    open_pos_df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
-    budgets_df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
+    with _EXCEL_LOCK:
+        open_pos_df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
+        budgets_df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
 
-    mask = (
-        (open_pos_df["sku"].astype(str) == str(sku))
-        & (open_pos_df["status"].astype(str).str.upper() == "OPEN")
-        & (open_pos_df["created_by"].astype(str).str.startswith("SCORPIO"))
-    )
-    cancelled_id = None
-    if mask.any():
-        idx = open_pos_df[mask].index[-1]
-        cancelled_id = str(open_pos_df.at[idx, "po_id"])
-        open_pos_df.at[idx, "status"] = "CANCELLED"
+        mask = (
+            (open_pos_df["sku"].astype(str) == str(sku))
+            & (open_pos_df["status"].astype(str).str.upper() == "OPEN")
+            & (open_pos_df["created_by"].astype(str).str.startswith("SCORPIO"))
+        )
+        cancelled_id = None
+        if mask.any():
+            idx = open_pos_df[mask].index[-1]
+            cancelled_id = str(open_pos_df.at[idx, "po_id"])
+            open_pos_df.at[idx, "status"] = "CANCELLED"
 
-        b_mask = budgets_df["dept_id"].astype(str) == str(dept_id)
-        if b_mask.any():
-            b_idx = budgets_df[b_mask].index[0]
-            current_rem = float(budgets_df.at[b_idx, "remaining_budget"])
-            budgets_df.at[b_idx, "remaining_budget"] = round(current_rem + float(total_amount), 2)
+            b_mask = budgets_df["dept_id"].astype(str) == str(dept_id)
+            if b_mask.any():
+                b_idx = budgets_df[b_mask].index[0]
+                current_rem = float(budgets_df.at[b_idx, "remaining_budget"])
+                budgets_df.at[b_idx, "remaining_budget"] = round(current_rem + float(total_amount), 2)
 
-        _write_open_pos_and_budgets(open_pos_df, budgets_df)
-    return cancelled_id
+            _write_open_pos_and_budgets(open_pos_df, budgets_df)
+        return cancelled_id
 
 
 def switch_to_backup_supplier(sku: str, backup_supplier_id: str) -> bool:
     """Switch SKU's default_supplier_id in inventory.xlsx to the approved backup vendor."""
-    _ensure_data_exists()
-    inv_df = pd.read_excel(INVENTORY_FILE)
-    sup_df = pd.read_excel(SUPPLIERS_FILE)
-    valid_backup = not sup_df[
-        (sup_df["sku"].astype(str) == str(sku))
-        & (sup_df["supplier_id"].astype(str) == str(backup_supplier_id))
-    ].empty
-    mask = inv_df["sku"].astype(str) == str(sku)
-    if mask.any() and valid_backup:
-        inv_df.at[inv_df[mask].index[0], "default_supplier_id"] = backup_supplier_id
-        inv_df.to_excel(INVENTORY_FILE, index=False)
-        return True
-    return False
+    with _EXCEL_LOCK:
+        inv_df = _read_excel_safe(INVENTORY_FILE)
+        sup_df = _read_excel_safe(SUPPLIERS_FILE)
+        valid_backup = not sup_df[
+            (sup_df["sku"].astype(str) == str(sku))
+            & (sup_df["supplier_id"].astype(str) == str(backup_supplier_id))
+        ].empty
+        mask = inv_df["sku"].astype(str) == str(sku)
+        if mask.any() and valid_backup:
+            inv_df.at[inv_df[mask].index[0], "default_supplier_id"] = backup_supplier_id
+            _atomic_write_df(inv_df, INVENTORY_FILE)
+            return True
+        return False
 
 
 def apply_erp_simulation(
@@ -331,70 +384,70 @@ def apply_erp_simulation(
     remaining_budget: float | None = None,
 ) -> None:
     """Apply live What-If overrides directly to the 4 Excel files for simulation."""
-    _ensure_data_exists()
-    inv_df = pd.read_excel(INVENTORY_FILE)
-    sup_df = pd.read_excel(SUPPLIERS_FILE)
-    open_pos_df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
-    budgets_df = pd.read_excel(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
+    with _EXCEL_LOCK:
+        inv_df = _read_excel_safe(INVENTORY_FILE)
+        sup_df = _read_excel_safe(SUPPLIERS_FILE)
+        open_pos_df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="open_pos")
+        budgets_df = _read_excel_safe(OPEN_POS_BUDGET_FILE, sheet_name="budgets")
 
-    inv_mask = inv_df["sku"].astype(str) == str(sku)
-    if not inv_mask.any():
-        return
-    i_idx = inv_df[inv_mask].index[0]
-    supplier_id = str(inv_df.at[i_idx, "default_supplier_id"])
-    dept_id = str(inv_df.at[i_idx, "dept_id"])
+        inv_mask = inv_df["sku"].astype(str) == str(sku)
+        if not inv_mask.any():
+            return
+        i_idx = inv_df[inv_mask].index[0]
+        supplier_id = str(inv_df.at[i_idx, "default_supplier_id"])
+        dept_id = str(inv_df.at[i_idx, "dept_id"])
 
-    if current_stock is not None:
-        inv_df.at[i_idx, "current_stock"] = int(current_stock)
-    if order_qty is not None:
-        inv_df.at[i_idx, "order_qty"] = int(order_qty)
+        if current_stock is not None:
+            inv_df.at[i_idx, "current_stock"] = int(current_stock)
+        if order_qty is not None:
+            inv_df.at[i_idx, "order_qty"] = int(order_qty)
 
-    sup_mask = (sup_df["sku"].astype(str) == str(sku)) & (
-        sup_df["supplier_id"].astype(str) == supplier_id
-    )
-    if sup_mask.any():
-        s_idx = sup_df[sup_mask].index[0]
-        if quoted_price is not None:
-            sup_df.at[s_idx, "current_quoted_price"] = float(quoted_price)
-        if risk_flag is not None:
-            sup_df.at[s_idx, "risk_flag"] = str(risk_flag).upper().strip()
-        if resolve_uom_to_drums is True:
-            sup_uom = str(sup_df.at[s_idx, "supplier_uom"])
-            inv_df.at[i_idx, "system_uom"] = sup_uom
-            sup_df.at[s_idx, "units_per_pack"] = 1
-        elif resolve_uom_to_drums is False and sku == "SKU-005":
-            inv_df.at[i_idx, "system_uom"] = "units"
-            sup_df.at[s_idx, "supplier_uom"] = "drum (20L)"
-            sup_df.at[s_idx, "units_per_pack"] = 20
+        sup_mask = (sup_df["sku"].astype(str) == str(sku)) & (
+            sup_df["supplier_id"].astype(str) == supplier_id
+        )
+        if sup_mask.any():
+            s_idx = sup_df[sup_mask].index[0]
+            if quoted_price is not None:
+                sup_df.at[s_idx, "current_quoted_price"] = float(quoted_price)
+            if risk_flag is not None:
+                sup_df.at[s_idx, "risk_flag"] = str(risk_flag).upper().strip()
+            if resolve_uom_to_drums is True:
+                sup_uom = str(sup_df.at[s_idx, "supplier_uom"])
+                inv_df.at[i_idx, "system_uom"] = sup_uom
+                sup_df.at[s_idx, "units_per_pack"] = 1
+            elif resolve_uom_to_drums is False and sku == "SKU-005":
+                inv_df.at[i_idx, "system_uom"] = "units"
+                sup_df.at[s_idx, "supplier_uom"] = "drum (20L)"
+                sup_df.at[s_idx, "units_per_pack"] = 20
 
-    if open_po_status is not None:
-        po_mask = open_pos_df["sku"].astype(str) == str(sku)
-        if po_mask.any():
-            for p_idx in open_pos_df[po_mask].index:
-                open_pos_df.at[p_idx, "status"] = str(open_po_status).upper().strip()
+        if open_po_status is not None:
+            po_mask = open_pos_df["sku"].astype(str) == str(sku)
+            if po_mask.any():
+                for p_idx in open_pos_df[po_mask].index:
+                    open_pos_df.at[p_idx, "status"] = str(open_po_status).upper().strip()
 
-    if remaining_budget is not None:
-        b_mask = budgets_df["dept_id"].astype(str) == dept_id
-        if b_mask.any():
-            budgets_df.at[budgets_df[b_mask].index[0], "remaining_budget"] = float(
-                remaining_budget
-            )
+        if remaining_budget is not None:
+            b_mask = budgets_df["dept_id"].astype(str) == dept_id
+            if b_mask.any():
+                budgets_df.at[budgets_df[b_mask].index[0], "remaining_budget"] = float(
+                    remaining_budget
+                )
 
-    inv_df.to_excel(INVENTORY_FILE, index=False)
-    sup_df.to_excel(SUPPLIERS_FILE, index=False)
-    _write_open_pos_and_budgets(open_pos_df, budgets_df)
+        _atomic_write_df(inv_df, INVENTORY_FILE)
+        _atomic_write_df(sup_df, SUPPLIERS_FILE)
+        _write_open_pos_and_budgets(open_pos_df, budgets_df)
 
 
 def reset_erp_baseline() -> None:
     """Restore all 4 Excel files to the exact 5 brief baseline scenarios."""
-    from setup_data import build_excel_files
+    with _EXCEL_LOCK:
+        from setup_data import build_excel_files
 
-    build_excel_files()
+        build_excel_files()
 
 
 def read_audit_log() -> pd.DataFrame:
-    _ensure_data_exists()
-    df = pd.read_excel(AUDIT_LOG_FILE)
+    df = _read_excel_safe(AUDIT_LOG_FILE)
     for col in AUDIT_COLUMNS:
         if col not in df.columns:
             df[col] = ""
@@ -410,44 +463,44 @@ def append_audit_log(
     po_status: str,
     timestamp: str | None = None,
 ) -> pd.DataFrame:
-    _ensure_data_exists()
-    df = read_audit_log()
-    ts = timestamp or datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    new_row = pd.DataFrame(
-        [
-            {
-                "timestamp": ts,
-                "sku": sku,
-                "item_name": item_name,
-                "decision": decision,
-                "reason": reason,
-                "llm_temp": round(float(llm_temp), 2),
-                "po_status": po_status,
-            }
-        ]
-    )
-    updated = pd.concat([new_row, df], ignore_index=True)
-    updated.to_excel(AUDIT_LOG_FILE, index=False)
-    return updated
+    with _EXCEL_LOCK:
+        df = read_audit_log()
+        ts = timestamp or datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        new_row = pd.DataFrame(
+            [
+                {
+                    "timestamp": ts,
+                    "sku": sku,
+                    "item_name": item_name,
+                    "decision": decision,
+                    "reason": reason,
+                    "llm_temp": round(float(llm_temp), 2),
+                    "po_status": po_status,
+                }
+            ]
+        )
+        updated = pd.concat([new_row, df], ignore_index=True)
+        _atomic_write_df(updated, AUDIT_LOG_FILE)
+        return updated
 
 
 def update_po_status(sku: str, new_status: str, note_reason: str | None = None) -> pd.DataFrame:
     """Update the latest audit row for a SKU in data/audit_log.xlsx."""
-    _ensure_data_exists()
-    df = read_audit_log()
-    mask = df["sku"].astype(str) == str(sku)
-    if mask.any():
-        idx = df[mask].index[0]
-        df.at[idx, "po_status"] = new_status
-        if note_reason:
-            df.at[idx, "reason"] = note_reason
-        df.at[idx, "timestamp"] = (
-            datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        )
-        df.to_excel(AUDIT_LOG_FILE, index=False)
-    return df
+    with _EXCEL_LOCK:
+        df = read_audit_log()
+        mask = df["sku"].astype(str) == str(sku)
+        if mask.any():
+            idx = df[mask].index[0]
+            df.at[idx, "po_status"] = new_status
+            if note_reason:
+                df.at[idx, "reason"] = note_reason
+            df.at[idx, "timestamp"] = (
+                datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            )
+            _atomic_write_df(df, AUDIT_LOG_FILE)
+        return df
 
 
 def clear_audit_log() -> None:
-    _ensure_data_exists()
-    pd.DataFrame(columns=AUDIT_COLUMNS).to_excel(AUDIT_LOG_FILE, index=False)
+    with _EXCEL_LOCK:
+        _atomic_write_df(pd.DataFrame(columns=AUDIT_COLUMNS), AUDIT_LOG_FILE)

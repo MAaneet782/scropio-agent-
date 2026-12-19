@@ -2,11 +2,41 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import pandas as pd
 
 DATA_DIR = Path(__file__).parent / "data"
+
+
+def _atomic_write_df(df: pd.DataFrame, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".xlsx")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        df.to_excel(tmp_path, index=False, engine="openpyxl")
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_sheets(sheets: dict[str, pd.DataFrame], target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}_", suffix=".xlsx")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
+            for sheet_name, df in sheets.items():
+                df.to_excel(writer, sheet_name=sheet_name, index=False)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def build_excel_files() -> None:
@@ -72,7 +102,7 @@ def build_excel_files() -> None:
             },
         ]
     )
-    inventory_df.to_excel(DATA_DIR / "inventory.xlsx", index=False)
+    _atomic_write_df(inventory_df, DATA_DIR / "inventory.xlsx")
 
     # 2. data/suppliers_and_catalog.xlsx
     suppliers_df = pd.DataFrame(
@@ -170,7 +200,7 @@ def build_excel_files() -> None:
             },
         ]
     )
-    suppliers_df.to_excel(DATA_DIR / "suppliers_and_catalog.xlsx", index=False)
+    _atomic_write_df(suppliers_df, DATA_DIR / "suppliers_and_catalog.xlsx")
 
     # 3. data/open_pos_and_budget.xlsx (2 sheets)
     open_pos_df = pd.DataFrame(
@@ -194,9 +224,10 @@ def build_excel_files() -> None:
             {"dept_id": "DEPT-MNT", "remaining_budget": 300000, "auto_po_limit": 200000},
         ]
     )
-    with pd.ExcelWriter(DATA_DIR / "open_pos_and_budget.xlsx", engine="openpyxl") as writer:
-        open_pos_df.to_excel(writer, sheet_name="open_pos", index=False)
-        budgets_df.to_excel(writer, sheet_name="budgets", index=False)
+    _atomic_write_sheets(
+        {"open_pos": open_pos_df, "budgets": budgets_df},
+        DATA_DIR / "open_pos_and_budget.xlsx",
+    )
 
     # 4. data/audit_log.xlsx (empty with headers)
     audit_df = pd.DataFrame(
@@ -210,7 +241,7 @@ def build_excel_files() -> None:
             "po_status",
         ]
     )
-    audit_df.to_excel(DATA_DIR / "audit_log.xlsx", index=False)
+    _atomic_write_df(audit_df, DATA_DIR / "audit_log.xlsx")
 
     print("Generated 4 Excel files in:", DATA_DIR)
     for name in (
