@@ -11,7 +11,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from agent import evaluate_sku, has_env_gemini_key, run_all_scenarios
+from agent import evaluate_sku, has_env_gemini_key, resume_hitl_decision, run_all_scenarios
 from tools import (
     append_audit_log,
     apply_erp_simulation,
@@ -1299,6 +1299,7 @@ def topbar(global_pause: bool, active_key_ok: bool) -> str:
             f'</div>'
             f'</div>'
             f'<div class="topbar-right">'
+            f'{pill("LangGraph Engine", "neutral", compact=True)}'
             f'{pill("4 Excel ERP files", "neutral", compact=True)}'
             f'{gem_chip}'
             f'{ks_pill}'
@@ -1741,6 +1742,7 @@ def handle_run_all() -> None:
         paused_categories=st.session_state.paused_categories,
         temperature=st.session_state.llm_temp,
         api_key_override=st.session_state.api_key_override,
+        enable_hitl=True,
     )
     for r in results:
         _commit_evaluation_result(r)
@@ -1748,20 +1750,21 @@ def handle_run_all() -> None:
 
 
 def handle_run_single(target_sku: str, show_live_steps: bool = True) -> None:
-    """Run one selected SKU cleanly with live step-by-step trace."""
+    """Run one selected SKU cleanly via LangGraph StateGraph with live progress."""
     if show_live_steps:
-        with st.status(f"Running Scorpio on {target_sku}...", expanded=True) as status:
-            st.write("1. Checking Global & Category Kill Switch gate...")
-            st.write("2. Reading `inventory.xlsx` & `open_pos_and_budget.xlsx`...")
-            st.write("3. Checking `suppliers_and_catalog.xlsx` (risk, price variance, UoM)...")
+        with st.status(f"Running Scorpio LangGraph on {target_sku}...", expanded=True) as status:
+            st.write("1. `kill_switch_gate` — checking Global & Category Kill Switch...")
+            st.write("2. `excel_erp_checks` — reading `inventory.xlsx`, `open_pos_and_budget.xlsx`, `suppliers_and_catalog.xlsx`...")
+            st.write("3. `traffic_light_router` — evaluating deterministic Green / Amber / Red rules...")
             res = evaluate_sku(
                 sku=target_sku,
                 global_pause=st.session_state.global_pause,
                 paused_categories=st.session_state.paused_categories,
                 temperature=st.session_state.llm_temp,
                 api_key_override=st.session_state.api_key_override,
+                enable_hitl=True,
             )
-            st.write(f"4. Decision: **{res['decision']}** · Draft source: `{res['note_source']}`")
+            st.write(f"4. `ai_drafting` — Decision: **{res['decision']}** · Draft source: `{res['note_source']}`")
             status.update(
                 label=f"{res['item_name']} ({target_sku}) → {res['decision']}",
                 state="complete",
@@ -1774,6 +1777,7 @@ def handle_run_single(target_sku: str, show_live_steps: bool = True) -> None:
             paused_categories=st.session_state.paused_categories,
             temperature=st.session_state.llm_temp,
             api_key_override=st.session_state.api_key_override,
+            enable_hitl=True,
         )
 
     _commit_evaluation_result(res)
@@ -1790,6 +1794,19 @@ def handle_status_update(
     custom_qty: int | None = None,
     custom_amount: float | None = None,
 ) -> None:
+    if new_status in ("APPROVED", "REJECTED") and res.get("thread_id"):
+        try:
+            resumed = resume_hitl_decision(
+                res["thread_id"],
+                action="approve" if new_status == "APPROVED" else "reject",
+                temperature=st.session_state.llm_temp,
+            )
+            if resumed:
+                res["tool_trace"] = resumed["tool_trace"]
+                res["graph_path"] = resumed.get("graph_path", [])
+        except Exception:
+            pass
+
     res["po_status"] = new_status
     if new_status == "ROLLED_BACK":
         cancel_po_in_erp(
@@ -1972,7 +1989,24 @@ def render_scenario_card(res: dict[str, Any]) -> None:
             if a3 is not None:
                 with a3:
                     if st.button(f"Use {backup_id}", key=f"backup_{res['sku']}", width="stretch"):
-                        if switch_to_backup_supplier(res["sku"], backup_id):
+                        resumed = None
+                        try:
+                            resumed = resume_hitl_decision(
+                                res.get("thread_id", ""),
+                                action="use_backup",
+                                backup_supplier_id=backup_id,
+                                temperature=st.session_state.llm_temp,
+                            )
+                        except Exception:
+                            resumed = None
+
+                        if resumed is not None:
+                            _commit_evaluation_result(resumed)
+                            existing = [r for r in st.session_state.results if r["sku"] != res["sku"]]
+                            existing.append(resumed)
+                            st.session_state.results = sorted(existing, key=lambda x: x["sku"])
+                            st.rerun()
+                        elif switch_to_backup_supplier(res["sku"], backup_id):
                             handle_run_single(res["sku"], show_live_steps=False)
                             st.rerun()
         elif decision == "BLOCKED":

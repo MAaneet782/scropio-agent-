@@ -1,29 +1,35 @@
 # Scorpio Auto-PO Control Tower
 
-A **B2B procurement governance prototype** — an autonomous buy-side Procurement AI Agent with a deterministic Kill Switch, built with **Python + Streamlit**, backed by a **4-file Excel mini-ERP** (`data/*.xlsx`) and optional server-side LLM phrasing.
+A **B2B procurement governance prototype** — an autonomous buy-side Procurement AI Agent orchestrated by **LangGraph (`StateGraph`)**, backed by a **4-file Excel mini-ERP** (`data/*.xlsx`), a deterministic Kill Switch gate, and optional server-side LLM phrasing.
 
-Scorpio monitors low-stock SKUs and routes Purchase Order (PO) decisions through a **3-tier deterministic safety boundary**—a two-level Kill Switch sitting outside the LLM, 5+1 deterministic Excel checks, and a 3-color decision router (`AUTO_PO`, `HUMAN_APPROVAL`, `BLOCKED`).
+Scorpio monitors low-stock SKUs and routes Purchase Order (PO) decisions through a **compiled LangGraph `StateGraph` (`MemorySaver` checkpointing + `interrupt()` HITL loop)** enforcing deterministic safety rules before any AI note is generated.
 
-## Architecture
+## LangGraph Architecture (`agent.py` + `tools.py`)
 
-1. **Node 1 — Kill Switch Gate (`agent.py`, pure Python):**
-   - **Global Kill Switch:** Immediately halts all autonomous PO creation (`PAUSED_BY_KILL_SWITCH`).
-   - **Category Pause Overrides:** Pause individual categories (`Bearings`, `Steel`, `Packaging`, `Gaskets`, `Paint`) without halting the rest of the pipeline.
-2. **Node 2 — Deterministic Excel ERP Tools (`tools.py`, reading `data/*.xlsx` via `pandas`):**
-   - `check_inventory(sku)`
-   - `check_open_pos(sku)`
-   - `check_supplier_risk(supplier_id)`
-   - `get_price_history(sku, supplier_id)`
-   - `verify_uom_and_catalog(sku, supplier_id)`
-   - `check_budget(dept_id, total_amount)`
-3. **Node 3 — 3-Color Decision Router (`agent.py`):**
-   - **GREEN (`AUTO_PO`):** All checks pass, no open PO, `LOW` supplier risk, price variance within `±5% (Assumption)`, exact UoM match, PO value `≤ ₹2,00,000 (Assumption)`, within department budget, and Kill Switch OFF. Includes `1-Click Undo PO` (`2-hour grace window (Assumption)`).
-   - **AMBER (`HUMAN_APPROVAL`):** Price spike beyond `±5% (Assumption)`, `MEDIUM`/`HIGH` supplier risk, UoM mismatch, or PO exceeds auto-approve limit. Supports `Approve`, `Reject`, and `Use SUP-B2` / `Use SUP-C2` backup supplier switching.
-   - **RED (`BLOCKED`):** Duplicate open PO (`PO-8841`), over department budget, or active Kill Switch override.
-4. **Drafting Layer (`agent.py`):**
-   - Used **only** to phrase plain-English PO briefs and escalation alerts—never for math, duplicate detection, risk scoring, or UoM conversion.
-   - Reads server-side `GEMINI_API_KEY` from `.env` (local) or Streamlit **Secrets** (`st.secrets`) cleanly without exposing API credentials or key inputs in the UI. Automatically falls back to deterministic templates if no secret is configured.
-   - Includes a sidebar **LLM Temperature** slider (`0.0` default factual B2B phrasing vs. `0.7`–`1.0` drift demonstration).
+```text
+START
+  │
+  ▼
+[kill_switch_gate] ──(PAUSED)───────────────────────────────────┐
+  │ (ACTIVE)                                                    │
+  ▼                                                             │
+[excel_erp_checks]  (6 LangGraph @tool wrappers reading Excel)  │
+  │                                                             │
+  ▼                                                             │
+[traffic_light_router]  (Green / Amber / Red rules)             │
+  │                                                             ▼
+  ├──(GREEN / RED / NO_ACTION)──────────────────────────▶ [ai_drafting] ──▶ END
+  │                                                             ▲
+  └──(AMBER: HUMAN_APPROVAL)──▶ [human_approval_gate] ──────────┘
+                                    │   (interrupt() checkpoint)
+                                    └──(Use SUP-B2 / SUP-C2)──▶ loops back to excel_erp_checks
+```
+
+1. **Node 1 — `kill_switch_gate` (pure Python outside LLM):** Enforces Global Kill Switch and per-category pauses (`PAUSED_BY_KILL_SWITCH`), skipping downstream ERP/LLM work immediately via conditional routing.
+2. **Node 2 — `excel_erp_checks` (`@tool` wrappers over `tools.py`):** Thread-locked, atomic Excel readers (`pandas` + `openpyxl`) executing `check_inventory`, `check_open_pos`, `check_supplier_risk`, `get_price_history`, `verify_uom_and_catalog`, and `check_budget`.
+3. **Node 3 — `traffic_light_router`:** Deterministic Green (`AUTO_PO`), Amber (`HUMAN_APPROVAL`), Red (`BLOCKED`), or `NO_ACTION` classification.
+4. **Node 4 — `ai_drafting`:** Phrases plain-English buyer alerts using `GEMINI_API_KEY` (`.env` locally or Streamlit `Secrets`) with clean deterministic template fallback when no secret is set.
+5. **Node 5 — `human_approval_gate` (`interrupt()` + `Command(resume=...)`):** Pauses Amber items on per-SKU checkpoints; clicking **`Approve`** / **`Reject`** finishes the thread cleanly, while clicking **`Use SUP-B2` / `Use SUP-C2`** switches vendors in Excel and loops back to `excel_erp_checks` automatically.
 
 ## Exact 5 Scenarios (`setup_data.py` / `data/*.xlsx`)
 
@@ -47,19 +53,17 @@ Scorpio monitors low-stock SKUs and routes Purchase Order (PO) decisions through
 ```bash
 pip install -r requirements.txt
 copy .env.example .env   # Optional: add GEMINI_API_KEY locally (never commit .env)
+python test_cli.py       # Prints LangGraph Mermaid diagram + runs HITL & Kill Switch tests
 streamlit run app.py
 ```
 
-If `./data/*.xlsx` files are absent on startup, `tools.py` automatically regenerates clean baseline workbooks via `setup_data.py`.
-
 ## Deploy to Streamlit Community Cloud
 
-1. Push this repository to GitHub (`.gitignore` already excludes `.env`, `.env.*`, `.streamlit/secrets.toml`, `__pycache__/`, and local `demo_videos/`).
+1. Push this repository to GitHub (`.gitignore` excludes `.env`, `.env.*`, `.streamlit/secrets.toml`, `__pycache__/`, and local media).
 2. Go to [share.streamlit.io](https://share.streamlit.io/) and click **New app**.
-3. Choose your repository/branch and set **Main file path** to `app.py`.
-4. *(Optional for live AI drafting)* Open **Advanced settings → Secrets** and add:
+3. Select your repository/branch and set **Main file path** to `app.py`.
+4. *(Optional)* Under **Advanced settings → Secrets**, add:
    ```toml
    GEMINI_API_KEY = "your_gemini_api_key_here"
    ```
-   *(If omitted, the app runs seamlessly using deterministic templates without crashing or showing key prompts.)*
 5. Click **Deploy**.
